@@ -1,0 +1,6 @@
+# Placeholder for Google Colab training dependencies (filled in at the dataset/training milestone).
+# Do not install these locally for M0/M1.
+# ultralytics
+# torch
+# torchvision
+# transformers
