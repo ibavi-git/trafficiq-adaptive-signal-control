@@ -5,7 +5,7 @@ An explainable adaptive traffic-signal control system for a 4-way intersection, 
 ## Current Milestone Status
 
 - **M0 (Setup & Hello-SUMO):** Project skeleton, virtual environment, 4-way 2-lane SUMO intersection network (`simulation/nets/`), and passing 60-second headless smoke test (`tests/test_sumo_smoke.py`).
-- **M1 (Signal Controllers & Safety Tests):** Not started.
+- **M1 (Signal Controllers & Safety Tests):** Fixed-time and rule-based adaptive controllers with shared yellow/all-red safety transitions.
 
 *(Milestones M2–M7 are planned in [docs/PLAN.md](docs/PLAN.md) and not implemented yet.)*
 
@@ -21,6 +21,10 @@ An explainable adaptive traffic-signal control system for a 4-way intersection, 
 3. Run the M0 smoke test:
    ```powershell
    python -m pytest tests/test_sumo_smoke.py -v
+   ```
+4. Run the M1 safety tests:
+   ```powershell
+   python -m pytest tests/test_signal_safety.py -v
    ```
 
 ## Watch the 4-Way Intersection in `sumo-gui`
