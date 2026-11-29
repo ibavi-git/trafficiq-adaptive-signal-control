@@ -15,6 +15,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from signal.adaptive_rules import AdaptiveRulesController
+from signal.max_pressure import MaxPressureController
 from signal.base import (
     APPROACHES,
     PHASES,
@@ -27,21 +28,29 @@ from signal.base import (
     SignalController,
 )
 from signal.fixed_time import FixedTimeController
-from simulation.demand_generator import PRESETS, generate_preset
+from simulation.demand_generator import PRESETS, generate_preset, whole_run_average_rates
 from simulation.sumo_runner import SimulationResult, run_closed_loop
 from evaluation.parse_sumo_metrics import SumoMetrics, parse_sumo_metrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-REGIMES = ("balanced_low", "balanced_peak", "asymmetric")
+REGIMES = ("shifting", "pulse")
 TUNING_SEEDS = (1, 2, 3)
 EVALUATION_SEEDS = tuple(range(100, 110))
 TUNING_CANDIDATES = (
-    (10, 30, 60, 0),
-    (10, 30, 60, 10),
-    (10, 45, 60, 25),
-    (10, 45, 60, 50),
-    (10, 60, 120, 100),
-    (10, 60, 120, 200),
+    (10, 20, 60, 0),
+    (10, 20, 60, 10),
+    (10, 25, 60, 25),
+    (10, 25, 60, 50),
+    (10, 20, 120, 100),
+    (10, 25, 120, 200),
+)
+MAX_PRESSURE_TUNING_CANDIDATES = (
+    (10, 20, 0),
+    (10, 20, 1),
+    (10, 20, 2),
+    (10, 25, 0),
+    (10, 25, 1),
+    (10, 25, 2),
 )
 NETWORK_SAFETY_TIMINGS = SafetyTimings(yellow_seconds=3, all_red_seconds=1)
 _CSV_FIELDS = (
@@ -75,16 +84,18 @@ class BenchmarkResult:
     plot_file: Path
     markdown_file: Path
     adaptive_parameters: tuple[int, int, int, float]
+    max_pressure_parameters: tuple[int, int, float]
     evaluation_rows: tuple[dict[str, object], ...]
 
 
 def run_benchmark(
-    output_dir: str | Path = PROJECT_ROOT / "outputs" / "benchmark",
+    output_dir: str | Path = PROJECT_ROOT / "outputs" / "benchmark_m2d",
     duration_seconds: int = 900,
     tuning_seeds: tuple[int, ...] = TUNING_SEEDS,
     evaluation_seeds: tuple[int, ...] = EVALUATION_SEEDS,
     regimes: tuple[str, ...] = REGIMES,
     tuning_candidates: tuple[tuple[int, int, int, float], ...] = TUNING_CANDIDATES,
+    max_pressure_candidates: tuple[tuple[int, int, float], ...] = MAX_PRESSURE_TUNING_CANDIDATES,
 ) -> BenchmarkResult:
     """Tune only on tuning seeds, then save evaluation-only comparison outputs."""
     _validate_inputs(duration_seconds, tuning_seeds, evaluation_seeds, regimes)
@@ -99,8 +110,14 @@ def run_benchmark(
         selected_parameters = _tune_adaptive(
             duration_seconds, tuning_seeds, regimes, tuning_candidates
         )
+        if not max_pressure_candidates or len(max_pressure_candidates) > 6:
+            raise ValueError("Max-pressure tuning requires between one and six configurations.")
+        selected_pressure_parameters = _tune_max_pressure(
+            duration_seconds, tuning_seeds, regimes, max_pressure_candidates
+        )
     else:
-        selected_parameters = (10, 30, 60, 25)
+        selected_parameters = (10, 20, 60, 10)
+        selected_pressure_parameters = (10, 20, 1)
 
     results: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="trafficiq-benchmark-") as temp_dir:
@@ -114,9 +131,18 @@ def run_benchmark(
                     duration_seconds,
                     seed,
                 )
-                for controller_name in ("fixed", "fixed_proportional", "adaptive"):
+                for controller_name in (
+                    "fixed",
+                    "fixed_proportional",
+                    "adaptive",
+                    "max_pressure",
+                ):
                     controller = _make_controller(
-                        controller_name, selected_parameters, regime
+                        controller_name,
+                        selected_parameters,
+                        selected_pressure_parameters,
+                        regime,
+                        duration_seconds,
                     )
                     run_dir = runs_dir / regime / str(seed) / controller_name
                     run_result = run_closed_loop(
@@ -141,12 +167,26 @@ def run_benchmark(
     markdown_file = output_path / "benchmark_summary.md"
     _write_csv(csv_file, results)
     _write_plot(plot_file, results, regimes)
-    _write_markdown(markdown_file, results, selected_parameters, regimes, evaluation_seeds)
+    _write_markdown(
+        markdown_file,
+        results,
+        selected_parameters,
+        selected_pressure_parameters,
+        regimes,
+        evaluation_seeds,
+    )
+    results_dir = PROJECT_ROOT / "docs" / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    markdown_copy = results_dir / "shifting_pulse_benchmark_summary.md"
+    plot_copy = results_dir / "shifting_pulse_comparison.png"
+    markdown_copy.write_bytes(markdown_file.read_bytes())
+    plot_copy.write_bytes(plot_file.read_bytes())
     return BenchmarkResult(
         csv_file=csv_file,
         plot_file=plot_file,
         markdown_file=markdown_file,
         adaptive_parameters=selected_parameters,
+        max_pressure_parameters=selected_pressure_parameters,
         evaluation_rows=tuple(results),
     )
 
@@ -202,7 +242,13 @@ def _tune_adaptive(
                 )
                 run_dir.mkdir(parents=True, exist_ok=True)
                 result = run_closed_loop(
-                    _make_controller("adaptive", candidate, regime),
+                    _make_controller(
+                        "adaptive",
+                        candidate,
+                        (10, 20, 1),
+                        regime,
+                        duration,
+                    ),
                     route_file,
                     run_dir,
                     duration_seconds=duration,
@@ -221,16 +267,80 @@ def _tune_adaptive(
     return min(scores)[2]
 
 
+def _tune_max_pressure(
+    duration: int,
+    seeds: tuple[int, ...],
+    regimes: tuple[str, ...],
+    candidates: tuple[tuple[int, int, float], ...],
+) -> tuple[int, int, float]:
+    if not candidates or len(candidates) > 6:
+        raise ValueError("Max-pressure tuning requires between one and six configurations.")
+    scores: list[tuple[float, float, tuple[int, int, float]]] = []
+    with tempfile.TemporaryDirectory(prefix="trafficiq-pressure-tuning-") as temp_dir:
+        root = Path(temp_dir)
+        for candidate_index, candidate in enumerate(candidates):
+            waits: list[float] = []
+            time_losses: list[float] = []
+            for regime in regimes:
+                for seed in seeds:
+                    route_file = generate_preset(
+                        regime,
+                        root / "demand" / regime / f"seed_{seed}.rou.xml",
+                        duration,
+                        seed,
+                    )
+                    run_dir = (
+                        root / "runs" / f"candidate_{candidate_index:02d}"
+                        / regime / str(seed)
+                    )
+                    run_dir.mkdir(parents=True, exist_ok=True)
+                    result = run_closed_loop(
+                        _make_controller(
+                            "max_pressure",
+                            (10, 20, 60, 0),
+                            candidate,
+                            regime,
+                            duration,
+                        ),
+                        route_file,
+                        run_dir,
+                        duration_seconds=duration,
+                        seed=seed,
+                    )
+                    metrics = _parse_metrics(result.tripinfo_file, result.queue_file)
+                    waits.append(metrics.average_wait_seconds)
+                    time_losses.append(metrics.average_time_loss_seconds)
+            scores.append(
+                (statistics.fmean(waits), statistics.fmean(time_losses), candidate)
+            )
+    return min(scores)[2]
+
+
 def _make_controller(
     name: str,
     parameters: tuple[int, int, int, float],
+    pressure_parameters: tuple[int, int, float],
     regime: str,
-) -> FixedTimeController | FixedProportionalController | AdaptiveRulesController:
+    duration_seconds: int,
+) -> (
+    FixedTimeController
+    | FixedProportionalController
+    | AdaptiveRulesController
+    | MaxPressureController
+):
     timings = NETWORK_SAFETY_TIMINGS
     if name == "fixed":
         return FixedTimeController(green_seconds=20, timings=timings)
     if name == "fixed_proportional":
-        return FixedProportionalController(regime, timings)
+        return FixedProportionalController(regime, duration_seconds, timings)
+    if name == "max_pressure":
+        minimum, maximum, margin = pressure_parameters
+        return MaxPressureController(
+            min_green_seconds=minimum,
+            max_green_seconds=maximum,
+            switch_margin=margin,
+            timings=timings,
+        )
     minimum, maximum, starvation_guard, switch_margin = parameters
     return AdaptiveRulesController(
         min_green_seconds=minimum,
@@ -247,9 +357,10 @@ class FixedProportionalController(SignalController):
     def __init__(
         self,
         regime: str,
+        duration_seconds: int,
         timings: SafetyTimings = NETWORK_SAFETY_TIMINGS,
     ) -> None:
-        rates = PRESETS[regime]
+        rates = whole_run_average_rates(regime, duration_seconds)
         north_south_rate = rates["north"] + rates["south"]
         east_west_rate = rates["east"] + rates["west"]
         total_rate = north_south_rate + east_west_rate
@@ -381,14 +492,15 @@ def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
 
 def _write_plot(path: Path, rows: list[dict[str, object]], regimes: tuple[str, ...]) -> None:
     grouped = _group_rows(rows)
-    figure, axis = plt.subplots(figsize=(9, 5))
+    figure, (wait_axis, pending_axis) = plt.subplots(2, 1, figsize=(10, 8))
     positions = list(range(len(regimes)))
-    width = 0.24
-    for offset, controller in (
-        (-width, "fixed"),
-        (0, "fixed_proportional"),
-        (width, "adaptive"),
-    ):
+    controllers = ("fixed", "fixed_proportional", "adaptive", "max_pressure")
+    width = 0.19
+    offsets = {
+        controller: (index - (len(controllers) - 1) / 2) * width
+        for index, controller in enumerate(controllers)
+    }
+    for controller in controllers:
         means = [
             statistics.fmean(
                 float(row["average_wait_seconds"])
@@ -396,17 +508,67 @@ def _write_plot(path: Path, rows: list[dict[str, object]], regimes: tuple[str, .
             )
             for regime in regimes
         ]
-        axis.bar(
-            [position + offset for position in positions],
+        wait_axis.bar(
+            [position + offsets[controller] for position in positions],
             means,
-            width,
+            width * 0.95,
             label=controller.replace("_", " ").title(),
         )
-    axis.set_xticks(positions, [regime.replace("_", " ").title() for regime in regimes])
-    axis.set_ylabel("Average completed-trip waiting time (seconds)")
-    axis.set_title("Fixed-Time, Proportional, and Adaptive Signal Control")
-    axis.grid(axis="y", alpha=0.25)
-    axis.legend()
+    labels = [regime.replace("_", " ").title() for regime in regimes]
+    wait_axis.set_xticks(positions, labels)
+    wait_axis.set_ylabel("Average trip wait (s)")
+    wait_axis.set_title("Demand-shift and pulse: controller comparison")
+    wait_axis.grid(axis="y", alpha=0.25)
+    wait_axis.legend(ncols=2)
+
+    pending_means = [
+        statistics.fmean(
+            float(row["pending"]) for row in grouped[(regime, controller)]
+        )
+        for regime in regimes
+        for controller in controllers
+    ]
+    delay_means = [
+        statistics.fmean(
+            float(row["mean_insertion_delay_seconds"])
+            for row in grouped[(regime, controller)]
+        )
+        for regime in regimes
+        for controller in controllers
+    ]
+    offsets_flat = [
+        positions[regime_index] + offsets[controller]
+        for regime_index in range(len(regimes))
+        for controller in controllers
+    ]
+    colors = [
+        plt.get_cmap("tab10")(controller_index)
+        for _regime in regimes
+        for controller_index, _controller in enumerate(controllers)
+    ]
+    pending_axis.bar(
+        offsets_flat,
+        pending_means,
+        width * 0.95,
+        color=colors,
+        alpha=0.75,
+        label="Pending vehicles",
+    )
+    pending_axis.set_xticks(positions, labels)
+    pending_axis.set_ylabel("Mean pending vehicles")
+    pending_axis.grid(axis="y", alpha=0.25)
+    delay_axis = pending_axis.twinx()
+    delay_axis.plot(
+        offsets_flat,
+        delay_means,
+        color="black",
+        marker="o",
+        linestyle="none",
+        label="Mean insertion delay",
+    )
+    delay_axis.set_ylabel("Mean insertion delay (s)")
+    pending_axis.legend(loc="upper left")
+    delay_axis.legend(loc="upper right")
     figure.tight_layout()
     figure.savefig(path, dpi=160)
     plt.close(figure)
@@ -416,12 +578,13 @@ def _write_markdown(
     path: Path,
     rows: list[dict[str, object]],
     parameters: tuple[int, int, int, float],
+    pressure_parameters: tuple[int, int, float],
     regimes: tuple[str, ...],
     seeds: tuple[int, ...],
 ) -> None:
     grouped = _group_rows(rows)
     lines = [
-        "# Fixed-Time vs Adaptive Benchmark",
+        "# Shifting and Pulse Demand Benchmark",
         "",
         f"Evaluation only: {len(seeds)} seeds ({min(seeds)}-{max(seeds)}); "
         "tuning seeds are excluded from this table.",
@@ -429,18 +592,22 @@ def _write_markdown(
         (
             "Adaptive parameters selected using tuning seeds only: "
             f"min green {parameters[0]} s, max green {parameters[1]} s, "
-            f"starvation guard {parameters[2]} s."
+            f"starvation guard {parameters[2]} s, switch margin {parameters[3]}."
+        ),
+        (
+            "Max-pressure parameters selected using tuning seeds only: "
+            f"min green {pressure_parameters[0]} s, max green "
+            f"{pressure_parameters[1]} s, switch margin {pressure_parameters[2]}."
         ),
         "Controller green commitments are enforced exactly; each completed green equals the sum of its logged commitments.",
         "",
         "| Regime | Controller | Wait mean +/- SD (s) | Time loss mean +/- SD (s) | "
-        "P95 wait mean +/- SD (s) | Throughput mean +/- SD | Paired fixed-adaptive wait (s) | "
-        "Switches/run | Mean green (s) | Lost-time share | Inserted/finished/active/pending | "
-        "Insertion delay (s) |",
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "P95 wait mean +/- SD (s) | Throughput mean +/- SD | Still in network mean +/- SD | "
+        "Pending mean +/- SD | Insertion delay mean +/- SD (s) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for regime in regimes:
-        for controller in ("fixed", "fixed_proportional", "adaptive"):
+        for controller in ("fixed", "fixed_proportional", "adaptive", "max_pressure"):
             group = grouped[(regime, controller)]
             metrics = {
                 key: _mean_std(group, key)
@@ -451,42 +618,37 @@ def _write_markdown(
                     "throughput",
                 )
             }
-            if controller == "adaptive":
-                paired = [
-                    float(row["paired_fixed_minus_adaptive_wait_seconds"])
-                    for row in group
-                ]
-                paired_text = _format_values(statistics.fmean(paired), _std(paired))
-            else:
-                paired_text = "-"
-            vehicles = "/".join(
-                f"{statistics.fmean(float(row[key]) for row in group):.1f}"
-                for key in ("inserted", "finished", "still_in_network", "pending")
-            )
             lines.append(
                 f"| {regime} | {controller} | "
                 f"{_format_values(*metrics['average_wait_seconds'])} | "
                 f"{_format_values(*metrics['average_time_loss_seconds'])} | "
                 f"{_format_values(*metrics['p95_wait_seconds'])} | "
-                f"{_format_values(*metrics['throughput'])} | {paired_text} | "
-                f"{statistics.fmean(float(row['switches']) for row in group):.2f} | "
-                f"{statistics.fmean(float(row['mean_green_seconds']) for row in group):.2f} | "
-                f"{statistics.fmean(float(row['lost_time_share']) for row in group):.3f} | "
-                f"{vehicles} | "
-                f"{statistics.fmean(float(row['mean_insertion_delay_seconds']) for row in group):.2f} |"
+                f"{_format_values(*metrics['throughput'])} | "
+                f"{_format_values(*_mean_std(group, 'still_in_network'))} | "
+                f"{_format_values(*_mean_std(group, 'pending'))} | "
+                f"{_format_values(*_mean_std(group, 'mean_insertion_delay_seconds'))} |"
             )
-        adaptive = grouped[(regime, "adaptive")]
-        paired_mean = statistics.fmean(
-            float(row["paired_fixed_minus_adaptive_wait_seconds"])
-            for row in adaptive
+        baseline_wait = statistics.fmean(
+            float(row["average_wait_seconds"])
+            for row in grouped[(regime, "fixed")]
         )
-        outcome = "adaptive improved" if paired_mean > 0 else "adaptive did not improve"
-        lines.extend(["", f"**{regime}: {outcome} paired wait by {paired_mean:.2f} s (fixed minus adaptive).**"])
+        adaptive_wait = statistics.fmean(
+            float(row["average_wait_seconds"])
+            for row in grouped[(regime, "adaptive")]
+        )
+        outcome = "beats" if adaptive_wait < baseline_wait else "does not beat"
+        lines.extend(
+            [
+                "",
+                f"**{regime}: adaptive {outcome} fixed average wait "
+                f"({adaptive_wait:.2f} s vs {baseline_wait:.2f} s).**",
+            ]
+        )
     lines.extend(
         [
             "",
-            "The proportional baseline preserves the 40-second green cycle and allocates its green time in proportion to known regime demand.",
-            "Lower wait/time-loss/lost-time is better; higher throughput is better. Counts and insertion delay are per-run means.",
+            "Both new presets have the same total expected arrival volume as balanced peak. Fixed-proportional green splits use each regime's whole-run average demand.",
+            "The plot's lower panel shows pending vehicles and insertion delay. Values in the table are evaluation-only run means +/- sample SD across seeds 100-109.",
             "",
         ]
     )
@@ -518,6 +680,7 @@ def _group_rows(
 if __name__ == "__main__":
     benchmark = run_benchmark()
     print(f"Adaptive parameters: {benchmark.adaptive_parameters}")
+    print(f"Max-pressure parameters: {benchmark.max_pressure_parameters}")
     print(f"CSV: {benchmark.csv_file}")
     print(f"Plot: {benchmark.plot_file}")
     print(f"Summary: {benchmark.markdown_file}")

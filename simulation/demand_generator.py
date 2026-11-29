@@ -6,7 +6,7 @@ import math
 import random
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Mapping
+from typing import Mapping, Sequence
 
 from signal.base import APPROACHES
 
@@ -21,6 +21,36 @@ PRESETS: dict[str, DemandPreset] = {
         "east": 600.0,
         "west": 600.0,
     },
+    "shifting": {approach: 1200.0 for approach in APPROACHES},
+    "pulse": {approach: 1200.0 for approach in APPROACHES},
+}
+
+BALANCED_PEAK_RATES: DemandPreset = {
+    approach: 1200.0 for approach in APPROACHES
+}
+SHIFT_NS_HEAVY: DemandPreset = {
+    "north": 1800.0,
+    "south": 1800.0,
+    "east": 600.0,
+    "west": 600.0,
+}
+SHIFT_EW_HEAVY: DemandPreset = {
+    "north": 600.0,
+    "south": 600.0,
+    "east": 1800.0,
+    "west": 1800.0,
+}
+PULSE_NS: DemandPreset = {
+    "north": 2400.0,
+    "south": 2400.0,
+    "east": 0.0,
+    "west": 0.0,
+}
+PULSE_EW: DemandPreset = {
+    "north": 0.0,
+    "south": 0.0,
+    "east": 2400.0,
+    "west": 2400.0,
 }
 
 ROUTES = {
@@ -36,6 +66,7 @@ def generate_demand(
     vehs_per_hour: Mapping[str, float],
     duration_seconds: float,
     seed: int,
+    rate_segments: Sequence[tuple[float, Mapping[str, float]]] | None = None,
 ) -> Path:
     """Write a seeded Poisson arrival schedule as explicit SUMO vehicles."""
     if not math.isfinite(duration_seconds) or duration_seconds <= 0:
@@ -74,18 +105,45 @@ def generate_demand(
             {"id": f"route_{approach}", "edges": f"{inbound} {outbound}"},
         )
 
+    segments = rate_segments or ((duration_seconds, vehs_per_hour),)
+    if not math.isclose(
+        math.fsum(segment_duration for segment_duration, _ in segments),
+        duration_seconds,
+        rel_tol=0,
+        abs_tol=1e-9,
+    ):
+        raise ValueError("Rate segment durations must sum to duration_seconds.")
+    normalized_segments: list[tuple[float, dict[str, float]]] = []
+    for segment_duration, segment_rates in segments:
+        if not math.isfinite(segment_duration) or segment_duration <= 0:
+            raise ValueError("Each rate segment duration must be finite and positive.")
+        if set(segment_rates) - set(APPROACHES):
+            raise ValueError("Rate segments contain an unknown approach.")
+        normalized_rates: dict[str, float] = {}
+        for approach in APPROACHES:
+            rate = float(segment_rates.get(approach, 0.0))
+            if not math.isfinite(rate) or rate < 0:
+                raise ValueError("Segment vehsPerHour rates must be finite and nonnegative.")
+            normalized_rates[approach] = rate
+        normalized_segments.append((segment_duration, normalized_rates))
+
     rng = random.Random(seed)
     vehicles: list[tuple[float, str, str]] = []
-    for approach in APPROACHES:
-        rate_per_second = rates[approach] / 3600.0
-        if rate_per_second == 0:
-            continue
-        departure = rng.expovariate(rate_per_second)
-        index = 0
-        while departure < duration_seconds:
-            vehicles.append((departure, approach, f"{approach}_{index:06d}"))
-            departure += rng.expovariate(rate_per_second)
-            index += 1
+    next_id = {approach: 0 for approach in APPROACHES}
+    segment_start = 0.0
+    for segment_duration, segment_rates in normalized_segments:
+        segment_end = segment_start + segment_duration
+        for approach in APPROACHES:
+            rate_per_second = segment_rates[approach] / 3600.0
+            if rate_per_second == 0:
+                continue
+            departure = segment_start + rng.expovariate(rate_per_second)
+            while departure < segment_end:
+                vehicle_id = f"{approach}_{next_id[approach]:06d}"
+                vehicles.append((departure, approach, vehicle_id))
+                next_id[approach] += 1
+                departure += rng.expovariate(rate_per_second)
+        segment_start = segment_end
 
     for departure, approach, vehicle_id in sorted(vehicles):
         ET.SubElement(
@@ -121,4 +179,58 @@ def generate_preset(
         rates = PRESETS[name]
     except KeyError as exc:
         raise ValueError(f"Unknown demand preset {name!r}; choose from {sorted(PRESETS)}.") from exc
-    return generate_demand(output_file, rates, duration_seconds, seed)
+    if name not in {"shifting", "pulse"}:
+        return generate_demand(output_file, rates, duration_seconds, seed)
+
+    if name == "shifting":
+        segments = (
+            (duration_seconds / 2, SHIFT_NS_HEAVY),
+            (duration_seconds / 2, SHIFT_EW_HEAVY),
+        )
+    else:
+        segments_list: list[tuple[float, Mapping[str, float]]] = []
+        elapsed = 0.0
+        pulse_index = 0
+        while elapsed < duration_seconds:
+            segment_duration = min(60.0, duration_seconds - elapsed)
+            pulse_rates = PULSE_NS if pulse_index % 2 == 0 else PULSE_EW
+            segments_list.append((segment_duration, pulse_rates))
+            elapsed += segment_duration
+            pulse_index += 1
+        segments = tuple(segments_list)
+    return generate_demand(
+        output_file,
+        rates,
+        duration_seconds,
+        seed,
+        rate_segments=segments,
+    )
+
+
+def whole_run_average_rates(
+    name: str, duration_seconds: float = 900
+) -> DemandPreset:
+    """Return each regime's exact time-weighted per-approach hourly rate."""
+    if name not in PRESETS:
+        raise ValueError(f"Unknown demand preset {name!r}; choose from {sorted(PRESETS)}.")
+    if not math.isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("duration_seconds must be finite and greater than zero.")
+    if name == "shifting":
+        return {
+            approach: (SHIFT_NS_HEAVY[approach] + SHIFT_EW_HEAVY[approach]) / 2
+            for approach in APPROACHES
+        }
+    if name == "pulse":
+        ns_duration = math.fsum(
+            min(60.0, duration_seconds - start)
+            for start in range(0, math.ceil(duration_seconds), 120)
+        )
+        ns_duration = min(duration_seconds, ns_duration)
+        ew_duration = duration_seconds - ns_duration
+        return {
+            "north": PULSE_NS["north"] * ns_duration / duration_seconds,
+            "south": PULSE_NS["south"] * ns_duration / duration_seconds,
+            "east": PULSE_EW["east"] * ew_duration / duration_seconds,
+            "west": PULSE_EW["west"] * ew_duration / duration_seconds,
+        }
+    return dict(PRESETS[name])
