@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import random
 import xml.etree.ElementTree as ET
@@ -11,6 +12,7 @@ from typing import Mapping, Sequence
 from controllers.base import APPROACHES
 
 DemandPreset = dict[str, float]
+VIDEO_DEMAND_FILE = Path(__file__).resolve().parents[1] / "data" / "video_demand.json"
 
 PRESETS: dict[str, DemandPreset] = {
     "balanced_low": {approach: 300.0 for approach in APPROACHES},
@@ -23,6 +25,7 @@ PRESETS: dict[str, DemandPreset] = {
     },
     "shifting": {approach: 1200.0 for approach in APPROACHES},
     "pulse": {approach: 1200.0 for approach in APPROACHES},
+    "video_clip": {approach: 0.0 for approach in APPROACHES},
 }
 
 BALANCED_PEAK_RATES: DemandPreset = {
@@ -173,12 +176,16 @@ def generate_preset(
     output_file: str | Path,
     duration_seconds: float,
     seed: int,
+    video_demand_file: str | Path = VIDEO_DEMAND_FILE,
 ) -> Path:
     """Generate one of the documented traffic-demand presets."""
     try:
         rates = PRESETS[name]
     except KeyError as exc:
         raise ValueError(f"Unknown demand preset {name!r}; choose from {sorted(PRESETS)}.") from exc
+    if name == "video_clip":
+        rates = _load_video_rates(video_demand_file)
+        return generate_demand(output_file, rates, duration_seconds, seed)
     if name not in {"shifting", "pulse"}:
         return generate_demand(output_file, rates, duration_seconds, seed)
 
@@ -208,7 +215,9 @@ def generate_preset(
 
 
 def whole_run_average_rates(
-    name: str, duration_seconds: float = 900
+    name: str,
+    duration_seconds: float = 900,
+    video_demand_file: str | Path = VIDEO_DEMAND_FILE,
 ) -> DemandPreset:
     """Return each regime's exact time-weighted per-approach hourly rate."""
     if name not in PRESETS:
@@ -233,4 +242,22 @@ def whole_run_average_rates(
             "east": PULSE_EW["east"] * ew_duration / duration_seconds,
             "west": PULSE_EW["west"] * ew_duration / duration_seconds,
         }
+    if name == "video_clip":
+        return _load_video_rates(video_demand_file)
     return dict(PRESETS[name])
+
+
+def _load_video_rates(path: str | Path) -> DemandPreset:
+    """Read validated, measured approach arrival rates from the video preset."""
+    with Path(path).open(encoding="utf-8") as demand_file:
+        payload = json.load(demand_file)
+    rates = payload.get("rates")
+    if not isinstance(rates, dict) or set(rates) != set(APPROACHES):
+        raise ValueError(
+            "Video demand file must contain rates for north, south, east, and west."
+        )
+    normalized = {approach: float(rates[approach]) for approach in APPROACHES}
+    for approach, rate in normalized.items():
+        if not math.isfinite(rate) or rate < 0:
+            raise ValueError(f"Video demand rate for {approach} must be finite and nonnegative.")
+    return normalized

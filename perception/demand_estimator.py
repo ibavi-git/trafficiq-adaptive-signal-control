@@ -30,6 +30,26 @@ def counts_to_veh_per_hour(
     }
 
 
+def arrival_counts_to_veh_per_hour(
+    counter_results: Mapping[str, Mapping[str, object]],
+    observation_seconds: float,
+) -> dict[str, float]:
+    """Convert only the counter's accepted-arrival totals to hourly rates."""
+    counts: dict[str, int] = {}
+    for approach in ("north", "south", "east", "west"):
+        try:
+            arrivals = counter_results[approach]["arrivals"]
+            total = arrivals["total"]
+        except (KeyError, TypeError) as exc:
+            raise ValueError(
+                f"Counter results are missing {approach} arrival totals."
+            ) from exc
+        if isinstance(total, bool) or not isinstance(total, (int, float)):
+            raise ValueError(f"{approach} arrival total must be numeric.")
+        counts[approach] = total
+    return counts_to_veh_per_hour(counts, observation_seconds)
+
+
 def write_demand_preset(
     rates: Mapping[str, float],
     output_file: str | Path,
@@ -59,3 +79,13 @@ def write_demand_preset(
         encoding="utf-8",
     )
     return output_path
+
+
+def write_arrival_demand_preset(
+    counter_results: Mapping[str, Mapping[str, object]],
+    observation_seconds: float,
+    output_file: str | Path,
+) -> Path:
+    """Write demand using accepted arrivals, excluding all other categories."""
+    rates = arrival_counts_to_veh_per_hour(counter_results, observation_seconds)
+    return write_demand_preset(rates, output_file)
