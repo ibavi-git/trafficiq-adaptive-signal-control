@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
 import statistics
 import tempfile
@@ -52,6 +53,8 @@ MAX_PRESSURE_TUNING_CANDIDATES = (
     (10, 25, 1),
     (10, 25, 2),
 )
+VIDEO_CLIP_ADAPTIVE_PARAMETERS = (10, 20, 60, 10)
+VIDEO_CLIP_MAX_PRESSURE_PARAMETERS = (10, 25, 2)
 NETWORK_SAFETY_TIMINGS = SafetyTimings(yellow_seconds=3, all_red_seconds=1)
 _CSV_FIELDS = (
     "regime",
@@ -99,14 +102,13 @@ def run_benchmark(
 ) -> BenchmarkResult:
     """Tune only on tuning seeds, then save evaluation-only comparison outputs."""
     _validate_inputs(duration_seconds, tuning_seeds, evaluation_seeds, regimes)
-    if not tuning_candidates:
-        raise ValueError("At least one adaptive tuning candidate is required.")
-    if len(tuning_candidates) > 6:
-        raise ValueError("Adaptive tuning is limited to six configurations.")
-
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
     if tuning_seeds:
+        if not tuning_candidates:
+            raise ValueError("At least one adaptive tuning candidate is required.")
+        if len(tuning_candidates) > 6:
+            raise ValueError("Adaptive tuning is limited to six configurations.")
         selected_parameters = _tune_adaptive(
             duration_seconds, tuning_seeds, regimes, tuning_candidates
         )
@@ -116,8 +118,8 @@ def run_benchmark(
             duration_seconds, tuning_seeds, regimes, max_pressure_candidates
         )
     else:
-        selected_parameters = (10, 20, 60, 10)
-        selected_pressure_parameters = (10, 20, 1)
+        selected_parameters = VIDEO_CLIP_ADAPTIVE_PARAMETERS
+        selected_pressure_parameters = VIDEO_CLIP_MAX_PRESSURE_PARAMETERS
 
     results: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="trafficiq-benchmark-") as temp_dir:
@@ -177,8 +179,9 @@ def run_benchmark(
     )
     results_dir = PROJECT_ROOT / "docs" / "results"
     results_dir.mkdir(parents=True, exist_ok=True)
-    markdown_copy = results_dir / "shifting_pulse_benchmark_summary.md"
-    plot_copy = results_dir / "shifting_pulse_comparison.png"
+    regime_label = "_".join(regimes)
+    markdown_copy = results_dir / f"{regime_label}_benchmark_summary.md"
+    plot_copy = results_dir / f"{regime_label}_comparison.png"
     markdown_copy.write_bytes(markdown_file.read_bytes())
     plot_copy.write_bytes(plot_file.read_bytes())
     return BenchmarkResult(
@@ -188,6 +191,17 @@ def run_benchmark(
         adaptive_parameters=selected_parameters,
         max_pressure_parameters=selected_pressure_parameters,
         evaluation_rows=tuple(results),
+    )
+
+
+def run_video_clip_benchmark() -> BenchmarkResult:
+    """Run the video-derived demand comparison without tuning or parameter changes."""
+    return run_benchmark(
+        output_dir=PROJECT_ROOT / "outputs" / "benchmark_video_clip",
+        duration_seconds=900,
+        tuning_seeds=(),
+        evaluation_seeds=EVALUATION_SEEDS,
+        regimes=("video_clip",),
     )
 
 
@@ -678,7 +692,18 @@ def _group_rows(
 
 
 if __name__ == "__main__":
-    benchmark = run_benchmark()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--video-clip",
+        action="store_true",
+        help="Benchmark the cached video-derived demand rates without tuning.",
+    )
+    arguments = parser.parse_args()
+    benchmark = (
+        run_video_clip_benchmark()
+        if arguments.video_clip
+        else run_benchmark()
+    )
     print(f"Adaptive parameters: {benchmark.adaptive_parameters}")
     print(f"Max-pressure parameters: {benchmark.max_pressure_parameters}")
     print(f"CSV: {benchmark.csv_file}")
