@@ -15,10 +15,20 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from signal.adaptive_rules import AdaptiveRulesController
-from signal.base import APPROACHES, SafetyTimings
+from signal.base import (
+    APPROACHES,
+    PHASES,
+    Approach,
+    ApproachDemand,
+    ControllerDecision,
+    DemandInputs,
+    Phase,
+    SafetyTimings,
+    SignalController,
+)
 from signal.fixed_time import FixedTimeController
 from simulation.demand_generator import PRESETS, generate_preset
-from simulation.sumo_runner import run_closed_loop
+from simulation.sumo_runner import SimulationResult, run_closed_loop
 from evaluation.parse_sumo_metrics import SumoMetrics, parse_sumo_metrics
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -26,10 +36,12 @@ REGIMES = ("balanced_low", "balanced_peak", "asymmetric")
 TUNING_SEEDS = (1, 2, 3)
 EVALUATION_SEEDS = tuple(range(100, 110))
 TUNING_CANDIDATES = (
-    (10, 30, 60),
-    (10, 45, 120),
-    (10, 60, 120),
-    (10, 60, 180),
+    (10, 30, 60, 0),
+    (10, 30, 60, 10),
+    (10, 45, 60, 25),
+    (10, 45, 60, 50),
+    (10, 60, 120, 100),
+    (10, 60, 120, 200),
 )
 NETWORK_SAFETY_TIMINGS = SafetyTimings(yellow_seconds=3, all_red_seconds=1)
 _CSV_FIELDS = (
@@ -41,6 +53,15 @@ _CSV_FIELDS = (
     "p95_wait_seconds",
     "throughput",
     "starvation_guard_triggers",
+    "switches",
+    "mean_green_seconds",
+    "lost_time_share",
+    "inserted",
+    "finished",
+    "still_in_network",
+    "pending",
+    "mean_insertion_delay_seconds",
+    "paired_fixed_minus_adaptive_wait_seconds",
     *(f"average_queue_{approach}_meters" for approach in APPROACHES),
     *(f"peak_queue_{approach}_meters" for approach in APPROACHES),
 )
@@ -53,7 +74,7 @@ class BenchmarkResult:
     csv_file: Path
     plot_file: Path
     markdown_file: Path
-    adaptive_parameters: tuple[int, int, int]
+    adaptive_parameters: tuple[int, int, int, float]
     evaluation_rows: tuple[dict[str, object], ...]
 
 
@@ -63,12 +84,14 @@ def run_benchmark(
     tuning_seeds: tuple[int, ...] = TUNING_SEEDS,
     evaluation_seeds: tuple[int, ...] = EVALUATION_SEEDS,
     regimes: tuple[str, ...] = REGIMES,
-    tuning_candidates: tuple[tuple[int, int, int], ...] = TUNING_CANDIDATES,
+    tuning_candidates: tuple[tuple[int, int, int, float], ...] = TUNING_CANDIDATES,
 ) -> BenchmarkResult:
     """Tune only on tuning seeds, then save evaluation-only comparison outputs."""
     _validate_inputs(duration_seconds, tuning_seeds, evaluation_seeds, regimes)
     if not tuning_candidates:
         raise ValueError("At least one adaptive tuning candidate is required.")
+    if len(tuning_candidates) > 6:
+        raise ValueError("Adaptive tuning is limited to six configurations.")
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
@@ -77,7 +100,7 @@ def run_benchmark(
             duration_seconds, tuning_seeds, regimes, tuning_candidates
         )
     else:
-        selected_parameters = (10, 60, 120)
+        selected_parameters = (10, 30, 60, 25)
 
     results: list[dict[str, object]] = []
     with tempfile.TemporaryDirectory(prefix="trafficiq-benchmark-") as temp_dir:
@@ -91,8 +114,10 @@ def run_benchmark(
                     duration_seconds,
                     seed,
                 )
-                for controller_name in ("fixed", "adaptive"):
-                    controller = _make_controller(controller_name, selected_parameters)
+                for controller_name in ("fixed", "fixed_proportional", "adaptive"):
+                    controller = _make_controller(
+                        controller_name, selected_parameters, regime
+                    )
                     run_dir = runs_dir / regime / str(seed) / controller_name
                     run_result = run_closed_loop(
                         controller,
@@ -106,12 +131,11 @@ def run_benchmark(
                             regime,
                             controller_name,
                             seed,
-                            run_result.tripinfo_file,
-                            run_result.queue_file,
-                            run_result.decisions_file,
+                            run_result,
                         )
                     )
 
+    _add_paired_wait_differences(results)
     csv_file = output_path / "benchmark_results.csv"
     plot_file = output_path / "comparison.png"
     markdown_file = output_path / "benchmark_summary.md"
@@ -148,9 +172,11 @@ def _tune_adaptive(
     duration: int,
     seeds: tuple[int, ...],
     regimes: tuple[str, ...],
-    candidates: tuple[tuple[int, int, int], ...],
-) -> tuple[int, int, int]:
-    scores: list[tuple[float, float, tuple[int, int, int]]] = []
+    candidates: tuple[tuple[int, int, int, float], ...],
+) -> tuple[int, int, int, float]:
+    if len(candidates) > 6:
+        raise ValueError("Adaptive tuning is limited to six configurations.")
+    scores: list[tuple[float, float, tuple[int, int, int, float]]] = []
     with tempfile.TemporaryDirectory(prefix="trafficiq-tuning-") as temp_dir:
         root = Path(temp_dir)
         route_files = {
@@ -176,7 +202,7 @@ def _tune_adaptive(
                 )
                 run_dir.mkdir(parents=True, exist_ok=True)
                 result = run_closed_loop(
-                    _make_controller("adaptive", candidate),
+                    _make_controller("adaptive", candidate, regime),
                     route_file,
                     run_dir,
                     duration_seconds=duration,
@@ -196,18 +222,86 @@ def _tune_adaptive(
 
 
 def _make_controller(
-    name: str, parameters: tuple[int, int, int]
-) -> FixedTimeController | AdaptiveRulesController:
+    name: str,
+    parameters: tuple[int, int, int, float],
+    regime: str,
+) -> FixedTimeController | FixedProportionalController | AdaptiveRulesController:
     timings = NETWORK_SAFETY_TIMINGS
     if name == "fixed":
         return FixedTimeController(green_seconds=20, timings=timings)
-    minimum, maximum, starvation_guard = parameters
+    if name == "fixed_proportional":
+        return FixedProportionalController(regime, timings)
+    minimum, maximum, starvation_guard, switch_margin = parameters
     return AdaptiveRulesController(
         min_green_seconds=minimum,
         max_green_seconds=maximum,
         timings=timings,
         starvation_guard_seconds=starvation_guard,
+        switch_margin=switch_margin,
     )
+
+
+class FixedProportionalController(SignalController):
+    """Fixed 40-second green cycle split using the regime's known demand ratio."""
+
+    def __init__(
+        self,
+        regime: str,
+        timings: SafetyTimings = NETWORK_SAFETY_TIMINGS,
+    ) -> None:
+        rates = PRESETS[regime]
+        north_south_rate = rates["north"] + rates["south"]
+        east_west_rate = rates["east"] + rates["west"]
+        total_rate = north_south_rate + east_west_rate
+        north_south_green = round(40 * north_south_rate / total_rate)
+        north_south_green = min(39, max(1, north_south_green))
+        self.green_seconds_by_phase = {
+            "north_south": north_south_green,
+            "east_west": 40 - north_south_green,
+        }
+        self.timings = timings
+
+    def decide(
+        self,
+        inputs: DemandInputs,
+        current_phase: Phase,
+        elapsed_green_seconds: int,
+        emergency_approach: Approach | None = None,
+    ) -> ControllerDecision:
+        normalized = {
+            approach: inputs.get(approach, ApproachDemand())
+            for approach in APPROACHES
+        }
+        if emergency_approach is not None:
+            target: Phase = (
+                "north_south"
+                if emergency_approach in ("north", "south")
+                else "east_west"
+            )
+            reason = (
+                f"Emergency request selects {target}; shared yellow and all-red "
+                "clearance remain mandatory."
+            )
+            rule = "emergency-request"
+        elif elapsed_green_seconds >= self.green_seconds_by_phase[current_phase]:
+            target = _other_phase(current_phase)
+            reason = f"The {self.green_seconds_by_phase[current_phase]}-second proportional green elapsed."
+            rule = "proportional-cycle-expired"
+        else:
+            target = current_phase
+            reason = (
+                f"Continue the {self.green_seconds_by_phase[current_phase]}-second "
+                "demand-proportional green."
+            )
+            rule = "proportional-green-hold"
+        return ControllerDecision(
+            inputs=normalized,
+            phase_scores={phase: 0.0 for phase in PHASES},
+            rule_fired=rule,
+            green_seconds=self.green_seconds_by_phase[target],
+            reason=reason,
+            requested_phase=target,
+        )
 
 
 def _parse_metrics(tripinfo: Path, queue: Path) -> SumoMetrics:
@@ -218,16 +312,19 @@ def _result_row(
     regime: str,
     controller: str,
     seed: int,
-    tripinfo: Path,
-    queue: Path,
-    decisions: Path,
+    run_result: SimulationResult,
 ) -> dict[str, object]:
-    metrics = _parse_metrics(tripinfo, queue)
-    with decisions.open(newline="", encoding="utf-8") as log_file:
-        starvation_triggers = sum(
-            row["rule_fired"] == "starvation-guard"
-            for row in csv.DictReader(log_file)
-        )
+    metrics = _parse_metrics(run_result.tripinfo_file, run_result.queue_file)
+    with run_result.decisions_file.open(newline="", encoding="utf-8") as log_file:
+        decision_rows = list(csv.DictReader(log_file))
+    starvation_triggers = sum(row["rule_fired"] == "starvation-guard" for row in decision_rows)
+    completed_greens = [
+        int(row["completed_green_seconds"])
+        for row in decision_rows
+        if row["completed_green_seconds"]
+    ]
+    switches = len(completed_greens)
+    clearance_steps = sum(row["stage"] in {"yellow", "all_red"} for row in decision_rows)
     row: dict[str, object] = {
         "regime": regime,
         "controller": controller,
@@ -237,11 +334,42 @@ def _result_row(
         "p95_wait_seconds": metrics.p95_wait_seconds,
         "throughput": metrics.throughput,
         "starvation_guard_triggers": starvation_triggers,
+        "switches": switches,
+        "mean_green_seconds": (
+            statistics.fmean(completed_greens) if completed_greens else 0.0
+        ),
+        "lost_time_share": clearance_steps / len(decision_rows),
+        "inserted": run_result.departed,
+        "finished": run_result.arrived,
+        "still_in_network": run_result.still_in_network,
+        "pending": run_result.pending,
+        "mean_insertion_delay_seconds": run_result.mean_insertion_delay_seconds,
+        "paired_fixed_minus_adaptive_wait_seconds": "",
     }
     for approach in APPROACHES:
         row[f"average_queue_{approach}_meters"] = metrics.average_queue_meters[approach]
         row[f"peak_queue_{approach}_meters"] = metrics.peak_queue_meters[approach]
     return row
+
+
+def _other_phase(phase: Phase) -> Phase:
+    return "east_west" if phase == "north_south" else "north_south"
+
+
+def _add_paired_wait_differences(rows: list[dict[str, object]]) -> None:
+    fixed_wait = {
+        (str(row["regime"]), int(row["seed"])): float(row["average_wait_seconds"])
+        for row in rows
+        if row["controller"] == "fixed"
+    }
+    adaptive_rows = [
+        row for row in rows if row["controller"] == "adaptive"
+    ]
+    for row in adaptive_rows:
+        pair = (str(row["regime"]), int(row["seed"]))
+        row["paired_fixed_minus_adaptive_wait_seconds"] = (
+            fixed_wait[pair] - float(row["average_wait_seconds"])
+        )
 
 
 def _write_csv(path: Path, rows: list[dict[str, object]]) -> None:
@@ -255,8 +383,12 @@ def _write_plot(path: Path, rows: list[dict[str, object]], regimes: tuple[str, .
     grouped = _group_rows(rows)
     figure, axis = plt.subplots(figsize=(9, 5))
     positions = list(range(len(regimes)))
-    width = 0.36
-    for offset, controller in ((-width / 2, "fixed"), (width / 2, "adaptive")):
+    width = 0.24
+    for offset, controller in (
+        (-width, "fixed"),
+        (0, "fixed_proportional"),
+        (width, "adaptive"),
+    ):
         means = [
             statistics.fmean(
                 float(row["average_wait_seconds"])
@@ -268,11 +400,11 @@ def _write_plot(path: Path, rows: list[dict[str, object]], regimes: tuple[str, .
             [position + offset for position in positions],
             means,
             width,
-            label=controller.title(),
+            label=controller.replace("_", " ").title(),
         )
     axis.set_xticks(positions, [regime.replace("_", " ").title() for regime in regimes])
     axis.set_ylabel("Average completed-trip waiting time (seconds)")
-    axis.set_title("Fixed-Time vs Adaptive Signal Control")
+    axis.set_title("Fixed-Time, Proportional, and Adaptive Signal Control")
     axis.grid(axis="y", alpha=0.25)
     axis.legend()
     figure.tight_layout()
@@ -283,7 +415,7 @@ def _write_plot(path: Path, rows: list[dict[str, object]], regimes: tuple[str, .
 def _write_markdown(
     path: Path,
     rows: list[dict[str, object]],
-    parameters: tuple[int, int, int],
+    parameters: tuple[int, int, int, float],
     regimes: tuple[str, ...],
     seeds: tuple[int, ...],
 ) -> None:
@@ -299,38 +431,79 @@ def _write_markdown(
             f"min green {parameters[0]} s, max green {parameters[1]} s, "
             f"starvation guard {parameters[2]} s."
         ),
-        (
-            "Limitation: the current SUMO runner logs adaptive green_seconds but does not "
-            "enforce it as a phase timer; switches follow the requested phase and green bounds."
-        ),
+        "Controller green commitments are enforced exactly; each completed green equals the sum of its logged commitments.",
         "",
-        "| Regime | Controller | Avg wait (s) | Avg time loss (s) | Mean seed p95 wait (s) | "
-        "Avg queue (m) | Peak queue (m) | Throughput | Starvation triggers/run |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Regime | Controller | Wait mean +/- SD (s) | Time loss mean +/- SD (s) | "
+        "P95 wait mean +/- SD (s) | Throughput mean +/- SD | Paired fixed-adaptive wait (s) | "
+        "Switches/run | Mean green (s) | Lost-time share | Inserted/finished/active/pending | "
+        "Insertion delay (s) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for regime in regimes:
-        for controller in ("fixed", "adaptive"):
+        for controller in ("fixed", "fixed_proportional", "adaptive"):
             group = grouped[(regime, controller)]
-            average = lambda key: statistics.fmean(float(row[key]) for row in group)
-            mean_queue = statistics.fmean(
-                float(row[f"average_queue_{approach}_meters"])
-                for row in group
-                for approach in APPROACHES
-            )
-            peak_queue = statistics.fmean(
-                float(row[f"peak_queue_{approach}_meters"])
-                for row in group
-                for approach in APPROACHES
+            metrics = {
+                key: _mean_std(group, key)
+                for key in (
+                    "average_wait_seconds",
+                    "average_time_loss_seconds",
+                    "p95_wait_seconds",
+                    "throughput",
+                )
+            }
+            if controller == "adaptive":
+                paired = [
+                    float(row["paired_fixed_minus_adaptive_wait_seconds"])
+                    for row in group
+                ]
+                paired_text = _format_values(statistics.fmean(paired), _std(paired))
+            else:
+                paired_text = "-"
+            vehicles = "/".join(
+                f"{statistics.fmean(float(row[key]) for row in group):.1f}"
+                for key in ("inserted", "finished", "still_in_network", "pending")
             )
             lines.append(
-                f"| {regime} | {controller} | {average('average_wait_seconds'):.2f} | "
-                f"{average('average_time_loss_seconds'):.2f} | "
-                f"{average('p95_wait_seconds'):.2f} | {mean_queue:.2f} | "
-                f"{peak_queue:.2f} | {average('throughput'):.1f} | "
-                f"{average('starvation_guard_triggers'):.2f} |"
+                f"| {regime} | {controller} | "
+                f"{_format_values(*metrics['average_wait_seconds'])} | "
+                f"{_format_values(*metrics['average_time_loss_seconds'])} | "
+                f"{_format_values(*metrics['p95_wait_seconds'])} | "
+                f"{_format_values(*metrics['throughput'])} | {paired_text} | "
+                f"{statistics.fmean(float(row['switches']) for row in group):.2f} | "
+                f"{statistics.fmean(float(row['mean_green_seconds']) for row in group):.2f} | "
+                f"{statistics.fmean(float(row['lost_time_share']) for row in group):.3f} | "
+                f"{vehicles} | "
+                f"{statistics.fmean(float(row['mean_insertion_delay_seconds']) for row in group):.2f} |"
             )
-    lines.extend(["", "Lower wait/time-loss/queue is better; higher throughput is better.", ""])
+        adaptive = grouped[(regime, "adaptive")]
+        paired_mean = statistics.fmean(
+            float(row["paired_fixed_minus_adaptive_wait_seconds"])
+            for row in adaptive
+        )
+        outcome = "adaptive improved" if paired_mean > 0 else "adaptive did not improve"
+        lines.extend(["", f"**{regime}: {outcome} paired wait by {paired_mean:.2f} s (fixed minus adaptive).**"])
+    lines.extend(
+        [
+            "",
+            "The proportional baseline preserves the 40-second green cycle and allocates its green time in proportion to known regime demand.",
+            "Lower wait/time-loss/lost-time is better; higher throughput is better. Counts and insertion delay are per-run means.",
+            "",
+        ]
+    )
     path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def _mean_std(rows: list[dict[str, object]], key: str) -> tuple[float, float]:
+    values = [float(row[key]) for row in rows]
+    return statistics.fmean(values), _std(values)
+
+
+def _std(values: list[float]) -> float:
+    return statistics.stdev(values) if len(values) > 1 else 0.0
+
+
+def _format_values(mean: float, deviation: float) -> str:
+    return f"{mean:.2f} +/- {deviation:.2f}"
 
 
 def _group_rows(

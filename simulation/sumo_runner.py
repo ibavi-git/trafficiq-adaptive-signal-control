@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 import shutil
+import statistics
 from dataclasses import asdict, dataclass
 from pathlib import Path
+import xml.etree.ElementTree as ET
 
 import traci
 
@@ -49,6 +51,9 @@ class SimulationResult:
     steps: int
     departed: int
     arrived: int
+    still_in_network: int
+    pending: int
+    mean_insertion_delay_seconds: float
 
 
 def run_closed_loop(
@@ -108,6 +113,9 @@ def run_closed_loop(
     departed = 0
     arrived = 0
     step_count = 0
+    insertion_delays: list[float] = []
+    committed_green_deadline: int | None = None
+    active_decision: ControllerDecision | None = None
     try:
         traffic_lights = traci.trafficlight.getIDList()
         if TRAFFIC_LIGHT_ID not in traffic_lights:
@@ -122,15 +130,31 @@ def run_closed_loop(
             while traci.simulation.getTime() < duration_seconds:
                 inputs = _read_inputs(lane_count)
                 state = safety.state
-                decision = controller.decide(
-                    inputs=inputs,
-                    current_phase=state.phase,
-                    elapsed_green_seconds=(
-                        state.elapsed_seconds if state.stage == "green" else 0
-                    ),
-                )
-                if state.stage == "green":
-                    safety.request_phase(decision.requested_phase)
+                commitment_start = False
+                completed_green_seconds: int | None = None
+                if state.stage == "green" and (
+                    active_decision is None
+                    or committed_green_deadline is None
+                    or state.elapsed_seconds >= committed_green_deadline
+                ):
+                    decision = controller.decide(
+                        inputs=inputs,
+                        current_phase=state.phase,
+                        elapsed_green_seconds=state.elapsed_seconds,
+                    )
+                    if decision.requested_phase != state.phase:
+                        completed_green_seconds = state.elapsed_seconds
+                        safety.request_phase(decision.requested_phase)
+                        committed_green_deadline = None
+                    else:
+                        committed_green_deadline = (
+                            state.elapsed_seconds + decision.green_seconds
+                        )
+                        commitment_start = True
+                    active_decision = decision
+                if active_decision is None:
+                    raise RuntimeError("Signal controller has no active decision to log.")
+                decision = active_decision
                 state = safety.state
 
                 signal_state = _signal_state(state.stage, state.phase)
@@ -152,6 +176,19 @@ def run_closed_loop(
                         signal_state,
                         inputs,
                         decision,
+                        (
+                            decision.green_seconds
+                            if commitment_start
+                            else None
+                        ),
+                        state.elapsed_seconds,
+                        completed_green_seconds,
+                        (
+                            max(0, committed_green_deadline - state.elapsed_seconds)
+                            if state.stage == "green"
+                            and committed_green_deadline is not None
+                            else 0
+                        ),
                     )
                 )
                 traci.simulationStep()
@@ -161,9 +198,16 @@ def run_closed_loop(
                 ):
                     raise RuntimeError("SUMO signal program overrode the controller.")
                 safety.step()
-                departed += len(traci.simulation.getDepartedIDList())
+                departed_ids = traci.simulation.getDepartedIDList()
+                departed += len(departed_ids)
+                insertion_delays.extend(
+                    traci.vehicle.getDepartDelay(vehicle_id)
+                    for vehicle_id in departed_ids
+                )
                 arrived += len(traci.simulation.getArrivedIDList())
                 step_count += 1
+        still_in_network = traci.vehicle.getIDCount()
+        pending = len(traci.simulation.getPendingVehicles())
     finally:
         traci.close()
 
@@ -175,6 +219,11 @@ def run_closed_loop(
         steps=step_count,
         departed=departed,
         arrived=arrived,
+        still_in_network=still_in_network,
+        pending=pending,
+        mean_insertion_delay_seconds=(
+            statistics.fmean(insertion_delays) if insertion_delays else 0.0
+        ),
     )
 
 
@@ -217,10 +266,31 @@ def _decision_row(
     signal_state: str,
     inputs: DemandInputs,
     decision: ControllerDecision,
+    green_seconds: int | None,
+    green_elapsed_seconds: int,
+    completed_green_seconds: int | None,
+    green_seconds_remaining: int,
 ) -> dict[str, object]:
     reason = decision.reason
-    if stage != "green":
-        reason = f"{reason} Clearance in progress; pending phase retained."
+    if stage == "green":
+        if green_seconds is None:
+            reason = (
+                f"Committed green continues; {green_seconds_remaining} seconds "
+                f"remain in the {decision.green_seconds}-second interval. "
+                f"{reason}"
+            )
+        else:
+            reason = (
+                f"Commit this green for {green_seconds} seconds, then re-evaluate. "
+                f"{reason}"
+            )
+    elif stage == "yellow":
+        reason = (
+            f"Green ended after {completed_green_seconds} seconds; "
+            f"yellow clearance is active. {reason}"
+        )
+    else:
+        reason = f"All-red clearance is active. {reason}"
     return {
         "time_seconds": f"{time_seconds:.1f}",
         "stage": stage,
@@ -238,7 +308,12 @@ def _decision_row(
             separators=(",", ":"),
         ),
         "rule_fired": decision.rule_fired,
-        "green_seconds": decision.green_seconds,
+        "green_seconds": green_seconds if green_seconds is not None else "",
+        "green_elapsed_seconds": green_elapsed_seconds,
+        "completed_green_seconds": (
+            completed_green_seconds if completed_green_seconds is not None else ""
+        ),
+        "green_seconds_remaining": green_seconds_remaining,
         "requested_phase": decision.requested_phase,
         "reason": reason,
     }
@@ -254,6 +329,9 @@ _CSV_FIELDS = (
     "phase_scores",
     "rule_fired",
     "green_seconds",
+    "green_elapsed_seconds",
+    "completed_green_seconds",
+    "green_seconds_remaining",
     "requested_phase",
     "reason",
 )

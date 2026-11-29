@@ -25,15 +25,19 @@ class AdaptiveRulesController(SignalController):
         max_green_seconds: int = 60,
         timings: SafetyTimings = SafetyTimings(),
         starvation_guard_seconds: int = 120,
+        switch_margin: float = 0,
     ) -> None:
         if min_green_seconds < 1 or max_green_seconds < min_green_seconds:
             raise ValueError("Green durations must satisfy 1 <= min <= max.")
         if starvation_guard_seconds < 1:
             raise ValueError("starvation_guard_seconds must be at least one.")
+        if switch_margin < 0:
+            raise ValueError("switch_margin cannot be negative.")
         self.min_green_seconds = min_green_seconds
         self.max_green_seconds = max_green_seconds
         self.timings = timings
         self.starvation_guard_seconds = starvation_guard_seconds
+        self.switch_margin = switch_margin
 
     def decide(
         self,
@@ -63,6 +67,7 @@ class AdaptiveRulesController(SignalController):
             self.min_green_seconds,
             self.max_green_seconds,
             self.starvation_guard_seconds,
+            self.switch_margin,
             emergency_approach,
         )
 
@@ -92,6 +97,7 @@ def _select_phase(
     minimum: int,
     maximum: int,
     starvation_guard: int,
+    switch_margin: float,
     emergency: Approach | None,
 ) -> tuple[Phase, str, str]:
     if emergency is not None:
@@ -112,13 +118,22 @@ def _select_phase(
     if starved is not None:
         target = _phase_for(starved)
         return target, "starvation-guard", f"{starved} reached the wait threshold; serve it."
-    if scores["north_south"] == scores["east_west"]:
-        return current, "score-tie-hold", "Phase scores are tied; keep the current phase."
-    target = max(PHASES, key=lambda phase: scores[phase])
+    other = _other_phase(current)
+    if scores[other] <= scores[current] + switch_margin:
+        return (
+            current,
+            "switch-margin-hold",
+            f"Keep {current}: {other} score ({scores[other]:.2f}) does not exceed "
+            f"the current score ({scores[current]:.2f}) by the "
+            f"{switch_margin:.2f} switch margin.",
+        )
+    target = other
     return (
         target,
         "higher-demand-score",
-        f"{target} has the higher weighted demand score ({scores[target]:.2f}).",
+        f"Switch to {target}: its score ({scores[target]:.2f}) exceeds "
+        f"{current} ({scores[current]:.2f}) by more than the "
+        f"{switch_margin:.2f} switch margin.",
     )
 
 
