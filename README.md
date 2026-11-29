@@ -5,7 +5,7 @@ An explainable adaptive traffic-signal control system for a 4-way intersection, 
 ## Current Milestone Status
 
 - **M0 (Setup & Hello-SUMO):** Project skeleton, virtual environment, 4-way 2-lane SUMO intersection network (`simulation/nets/`), and passing 60-second headless smoke test (`tests/test_sumo_smoke.py`).
-- **M1 (Signal Controllers & Safety Tests):** Fixed-time and rule-based adaptive controllers with shared yellow/all-red safety transitions.
+- **M1 (Signal Controllers & Safety Tests):** Fixed-time and rule-based adaptive controllers in `controllers/`, with shared yellow/all-red safety transitions.
 - **M2A (SUMO Closed Loop):** Deterministic demand generation and TraCI-driven runs with controller decision logs and trip information.
 - **M2B (Fixed vs Adaptive Benchmark):** Separate tuning/evaluation seeds, trip and queue metrics, CSV/PNG results, and a markdown comparison.
 

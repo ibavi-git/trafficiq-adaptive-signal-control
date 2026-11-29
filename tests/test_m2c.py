@@ -1,9 +1,9 @@
 import csv
 
 from evaluation.run_benchmark import FixedProportionalController
-from signal.adaptive_rules import AdaptiveRulesController
-from signal.base import ApproachDemand, SafetyTimings
-from signal.fixed_time import FixedTimeController
+from controllers.adaptive_rules import AdaptiveRulesController
+from controllers.base import ApproachDemand, SafetyTimings
+from controllers.fixed_time import FixedTimeController
 from simulation.demand_generator import generate_preset
 from simulation.sumo_runner import run_closed_loop
 

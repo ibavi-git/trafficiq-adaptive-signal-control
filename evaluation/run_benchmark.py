@@ -14,9 +14,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from signal.adaptive_rules import AdaptiveRulesController
-from signal.max_pressure import MaxPressureController
-from signal.base import (
+from controllers.adaptive_rules import AdaptiveRulesController
+from controllers.max_pressure import MaxPressureController
+from controllers.base import (
     APPROACHES,
     PHASES,
     Approach,
@@ -27,7 +27,7 @@ from signal.base import (
     SafetyTimings,
     SignalController,
 )
-from signal.fixed_time import FixedTimeController
+from controllers.fixed_time import FixedTimeController
 from simulation.demand_generator import PRESETS, generate_preset, whole_run_average_rates
 from simulation.sumo_runner import SimulationResult, run_closed_loop
 from evaluation.parse_sumo_metrics import SumoMetrics, parse_sumo_metrics

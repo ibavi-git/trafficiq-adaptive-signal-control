@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 import traci
 
-from signal.base import (
+from controllers.base import (
     APPROACHES,
     PHASES,
     PHASE_APPROACHES,

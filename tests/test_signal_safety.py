@@ -1,10 +1,10 @@
-from signal.adaptive_rules import AdaptiveRulesController
-from signal.base import (
+from controllers.adaptive_rules import AdaptiveRulesController
+from controllers.base import (
     ApproachDemand,
     SafetyTimings,
     SignalSafetyMachine,
 )
-from signal.fixed_time import FixedTimeController
+from controllers.fixed_time import FixedTimeController
 
 
 def test_phase_change_never_jumps_directly_between_greens():

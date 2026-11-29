@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from signal.base import APPROACHES
+from controllers.base import APPROACHES
 
 DemandPreset = dict[str, float]
 

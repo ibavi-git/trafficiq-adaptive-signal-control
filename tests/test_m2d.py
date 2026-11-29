@@ -1,7 +1,7 @@
 import xml.etree.ElementTree as ET
 
-from signal.base import ApproachDemand, SafetyTimings
-from signal.max_pressure import MaxPressureController
+from controllers.base import ApproachDemand, SafetyTimings
+from controllers.max_pressure import MaxPressureController
 from simulation.demand_generator import (
     BALANCED_PEAK_RATES,
     generate_preset,

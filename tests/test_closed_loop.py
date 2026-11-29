@@ -3,9 +3,9 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from signal.adaptive_rules import AdaptiveRulesController
-from signal.base import SafetyTimings
-from signal.fixed_time import FixedTimeController
+from controllers.adaptive_rules import AdaptiveRulesController
+from controllers.base import SafetyTimings
+from controllers.fixed_time import FixedTimeController
 from simulation.demand_generator import PRESETS, generate_preset
 from simulation.sumo_runner import run_closed_loop
 
