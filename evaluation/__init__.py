@@ -1,1 +1,1 @@
-"""Evaluation module (planned for M2)."""
+"""TrafficIQ metrics and benchmark evaluation."""
